@@ -60,6 +60,8 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.PurpleAccent
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextWhite
+import android.net.Uri
+import androidx.compose.runtime.DisposableEffect
 import com.example.util.QrCodeGenerator
 
 @Composable
@@ -73,7 +75,26 @@ fun GroupShareScreen(
     // Never show placeholder phones: only peers discovered on the current LAN are real.
     val joinedPeers = discoveredDevices
 
-    val groupQrPayload = "infinitespeed://pair?device=${viewModel.deviceId}&port=8990&pin=${viewModel.pairingPin}&name=${viewModel.deviceName}"
+    // The group host must actually listen, otherwise a phone joining by QR
+    // connects to a port where nothing is running.
+    DisposableEffect(Unit) {
+        viewModel.startReceiving()
+        onDispose { viewModel.stopReceiving() }
+    }
+
+    val groupQrPayload = remember(viewModel.localIp, viewModel.deviceId, viewModel.pairingPin, viewModel.deviceName) {
+        Uri.Builder()
+            .scheme("infinitespeed")
+            .authority("pair")
+            .appendQueryParameter("v", "2")
+            .appendQueryParameter("ip", viewModel.localIp)
+            .appendQueryParameter("device", viewModel.deviceId)
+            .appendQueryParameter("port", "8990")
+            .appendQueryParameter("pin", viewModel.pairingPin)
+            .appendQueryParameter("name", viewModel.deviceName)
+            .build()
+            .toString()
+    }
     val qrImage = remember(groupQrPayload) {
         QrCodeGenerator.generateQrImageBitmap(groupQrPayload, 420)
     }

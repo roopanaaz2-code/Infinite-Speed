@@ -152,11 +152,20 @@ fun RadarDiscoveryScreen(
                         .build()
                     GmsBarcodeScanning.getClient(context, options).startScan()
                         .addOnSuccessListener { barcode ->
-                            barcode.rawValue?.let {
-                                viewModel.connectFromQr(it).exceptionOrNull()?.let { error ->
+                            val raw = barcode.rawValue
+                            if (raw.isNullOrBlank()) {
+                                Toast.makeText(context, "QR code could not be read. Try again in good light", Toast.LENGTH_LONG).show()
+                            } else {
+                                viewModel.connectFromQr(raw).exceptionOrNull()?.let { error ->
                                     Toast.makeText(context, error.message ?: "QR peer is not reachable", Toast.LENGTH_LONG).show()
                                 }
                             }
+                        }
+                        .addOnFailureListener { error ->
+                            Toast.makeText(context, "QR scanner failed: ${error.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+                        }
+                        .addOnCanceledListener {
+                            Toast.makeText(context, "QR scan cancelled", Toast.LENGTH_SHORT).show()
                         }
                 }) {
                     Icon(

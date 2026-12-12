@@ -50,7 +50,16 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.LocalContext
+import com.example.storage.MediaScanner
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -93,6 +102,61 @@ fun SendFilePickerScreen(
     val selectedFiles by viewModel.selectedFiles.collectAsState()
 
     var showSortMenu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    // Re-scan every time this screen opens (permission may have just been
+    // granted, or new files may have arrived since the app started).
+    LaunchedEffect(Unit) { viewModel.refreshFiles() }
+
+    var permissionTick by remember { mutableIntStateOf(0) }
+    val hasFullMediaAccess = remember(permissionTick) { MediaScanner.hasFullMediaAccess(context) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permissionTick++
+        viewModel.refreshFiles()
+    }
+    // System file browser: works on every phone and Android version, even
+    // with no media permission at all. Selected files go straight to the cart.
+    val browseLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        val items = uris.mapNotNull { uri ->
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            var name = uri.lastPathSegment ?: "file"
+            var size = 0L
+            runCatching {
+                context.contentResolver.query(
+                    uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val ni = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val si = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (ni >= 0) cursor.getString(ni)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        if (si >= 0 && !cursor.isNull(si)) size = cursor.getLong(si)
+                    }
+                }
+            }
+            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val category = when {
+                mime.startsWith("image/") -> FileCategory.PHOTO
+                mime.startsWith("video/") -> FileCategory.VIDEO
+                mime.startsWith("audio/") -> FileCategory.AUDIO
+                mime == "application/vnd.android.package-archive" -> FileCategory.APP
+                else -> FileCategory.DOCUMENT
+            }
+            FileItem(
+                id = "browse_${uri.hashCode()}_$name",
+                name = name, path = uri.toString(), size = size,
+                mimeType = mime, category = category, isSelected = true
+            )
+        }
+        viewModel.addExternalFiles(items)
+    }
 
     val categories = listOf(
         FileCategory.ALL,
@@ -213,6 +277,54 @@ fun SendFilePickerScreen(
                 singleLine = true
             )
 
+            // Media permission help + universal file browser.
+            // Without full access Android hides most photos/videos/audio,
+            // which is why lists looked empty on some phones.
+            if (!hasFullMediaAccess) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Allow photo, video & audio access so all your files show here on this phone.",
+                            fontSize = 13.sp, color = TextWhite
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { permissionLauncher.launch(MediaScanner.mediaPermissions()) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanElectric),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Allow Access", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                            Button(
+                                onClick = { browseLauncher.launch(arrayOf("*/*")) },
+                                colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Browse Files", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(
+                        onClick = { browseLauncher.launch(arrayOf("*/*")) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Browse Files", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+
             // Category Tab Row
             ScrollableTabRow(
                 selectedTabIndex = categories.indexOf(currentCategory).coerceAtLeast(0),
@@ -268,6 +380,14 @@ fun SendFilePickerScreen(
                             color = TextMuted,
                             fontSize = 14.sp
                         )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = { browseLauncher.launch(arrayOf("*/*")) },
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanElectric),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Browse Files on this Phone", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
                     }
                 }
             } else {

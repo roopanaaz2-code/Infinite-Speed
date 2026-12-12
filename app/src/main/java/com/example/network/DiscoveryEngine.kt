@@ -58,6 +58,8 @@ class DiscoveryEngine(
                 serviceName = "InfiniteSpeed-$deviceName"
                 serviceType = SERVICE_TYPE
                 setPort(port)
+                // Carry the real deviceId so QR pairing can match this peer.
+                setAttribute("deviceId", deviceId)
             }
 
             nsdRegistrationListener = object : NsdManager.RegistrationListener {
@@ -76,7 +78,7 @@ class DiscoveryEngine(
             try {
                 socket = DatagramSocket()
                 socket.broadcast = true
-                val beaconMessage = "INFINITE_SPEED_BEACON:$deviceName:$port:$deviceId"
+                val beaconMessage = "INFINITE_SPEED_BEACON|$deviceName|$port|$deviceId"
                 val sendData = beaconMessage.toByteArray()
 
                 while (isActive) {
@@ -137,8 +139,11 @@ class DiscoveryEngine(
                         // Ignore our own broadcast
                         if (senderIp == NetworkUtils.getLocalIpAddress()) continue
 
-                        if (message.startsWith("INFINITE_SPEED_BEACON:")) {
-                            val parts = message.split(":")
+                        if (message.startsWith("INFINITE_SPEED_BEACON")) {
+                            // "|" delimiter: device names may contain ":".
+                            // Old ":" beacons are still accepted.
+                            val parts = if (message.contains("|")) message.split("|")
+                                else message.split(":")
                             if (parts.size >= 4) {
                                 val name = parts[1]
                                 val port = parts[2].toIntOrNull() ?: DEFAULT_HTTP_PORT
@@ -183,9 +188,11 @@ class DiscoveryEngine(
                                 if (host == NetworkUtils.getLocalIpAddress()) return
                                 val port = resolvedInfo.port
                                 val name = resolvedInfo.serviceName.removePrefix("InfiniteSpeed-")
+                                val txtId = resolvedInfo.attributes["deviceId"]
+                                    ?.let { String(it, Charsets.UTF_8) }?.takeIf { it.isNotBlank() }
                                 addOrUpdateDevice(
                                     PeerDevice(
-                                        id = "nsd_$host",
+                                        id = txtId ?: "nsd_$host",
                                         name = name,
                                         ipAddress = host,
                                         port = port,
@@ -224,7 +231,12 @@ class DiscoveryEngine(
         val current = _discoveredDevices.value.toMutableList()
         val index = current.indexOfFirst { it.ipAddress == peer.ipAddress }
         if (index >= 0) {
-            current[index] = peer
+            val existing = current[index]
+            // Never let an NSD placeholder id ("nsd_<ip>") overwrite the real
+            // deviceId learned from the UDP beacon: QR pairing matches on it.
+            current[index] = if (peer.id.startsWith("nsd_") && !existing.id.startsWith("nsd_")) {
+                peer.copy(id = existing.id, name = existing.name)
+            } else peer
         } else {
             current.add(peer)
         }

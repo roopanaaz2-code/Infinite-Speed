@@ -236,19 +236,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectFromQr(rawValue: String): Result<Unit> {
         return try {
-            val uri = Uri.parse(rawValue)
+            val uri = Uri.parse(rawValue.trim())
             if (uri.scheme != "infinitespeed" || uri.host != "pair") {
-                return Result.failure(IllegalArgumentException("Not an Infinite Speed pairing QR"))
+                return Result.failure(IllegalArgumentException("This is not an Infinite Speed pairing QR code"))
+            }
+            if (_selectedFiles.value.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Select the files first, then scan the receiver QR code"))
             }
             val deviceId = uri.getQueryParameter("device").orEmpty()
+            val port = uri.getQueryParameter("port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 8990
+            val qrIp = uri.getQueryParameter("ip")?.trim().orEmpty()
+            // Prefer the IP embedded in the QR (v2): it connects directly and
+            // does not depend on UDP/NSD discovery having found the peer,
+            // which many routers/hotspots block. Fall back to discovery for
+            // old QR codes that carry no IP.
             val discovered = transferManager.discovery.discoveredDevices.value
                 .firstOrNull { it.id == deviceId }
-                ?: return Result.failure(IllegalArgumentException("Peer is not visible on the same Wi-Fi or hotspot"))
+            val ip = when {
+                qrIp.isNotBlank() && qrIp != "127.0.0.1" -> qrIp
+                discovered != null -> discovered.ipAddress
+                else -> return Result.failure(
+                    IllegalArgumentException("Receiver not reachable. Keep both phones on the same Wi-Fi/hotspot and keep the Receive screen open, then scan again")
+                )
+            }
             sendToPeer(PeerDevice(
-                id = discovered.id,
-                name = uri.getQueryParameter("name") ?: "Infinite Speed Peer",
-                ipAddress = discovered.ipAddress,
-                port = discovered.port,
+                id = deviceId.ifBlank { "qr_$ip" },
+                name = uri.getQueryParameter("name") ?: discovered?.name ?: "Infinite Speed Peer",
+                ipAddress = ip,
+                port = port,
                 connectionType = "QR / Wi-Fi LAN",
                 pairingPin = uri.getQueryParameter("pin")
             ))
@@ -256,6 +271,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /** Files picked through the system file browser (works on every phone,
+     *  even when media permission is denied or only partial access was given). */
+    fun addExternalFiles(items: List<FileItem>) {
+        if (items.isEmpty()) return
+        val current = _selectedFiles.value.toMutableMap()
+        items.forEach { current[it.id] = it.copy(isSelected = true) }
+        _selectedFiles.value = current
     }
 
     fun acceptIncomingTransfer() {
