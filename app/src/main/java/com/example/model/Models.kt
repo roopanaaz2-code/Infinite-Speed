@@ -20,7 +20,9 @@ data class FileItem(
     val category: FileCategory,
     val dateModified: Long = System.currentTimeMillis(),
     val packageName: String? = null, // For APK apps
-    val isSelected: Boolean = false
+    val isSelected: Boolean = false,
+    // Folder sharing: path relative to the shared folder root, e.g. "Photos/2024/img.jpg"
+    val relativePath: String? = null
 ) {
     val formattedSize: String
         get() {
@@ -41,7 +43,8 @@ data class PeerDevice(
     val isPaired: Boolean = false,
     val connectionType: String = "Wi-Fi LAN",
     val lastSeen: Long = System.currentTimeMillis(),
-    val pairingPin: String? = null
+    val pairingPin: String? = null,
+    val hasAvatar: Boolean = false
 )
 
 enum class TransferDirection {

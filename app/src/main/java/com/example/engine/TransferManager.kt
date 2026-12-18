@@ -15,6 +15,7 @@ import com.example.network.TransferClient
 import com.example.network.TransferServer
 import com.example.security.SecurityUtils
 import com.example.service.TransferForegroundService
+import com.example.storage.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,7 +75,8 @@ class TransferManager(
     private val repository: TransferRepository,
     private val scope: CoroutineScope
 ) {
-    val deviceName: String = "Infinite-${Build.MODEL.replace(" ", "")}"
+    var deviceName: String = AppSettings.deviceName(context)
+        ?: "Infinite-${Build.MODEL.replace(" ", "")}"
     val pairingPin: String = SecurityUtils.generatePairingPin()
     val deviceId: String = UUID.randomUUID().toString().take(8)
 
@@ -128,9 +130,9 @@ class TransferManager(
                             TransferEntity(
                                 transferId = p.fileId,
                                 fileName = p.fileName,
-                                filePath = p.fileName,
+                                filePath = p.savedPath ?: p.fileName,
                                 fileSize = p.totalBytes,
-                                mimeType = "application/octet-stream",
+                                mimeType = p.mimeType,
                                 direction = TransferDirection.RECEIVE,
                                 peerName = "Sender Device",
                                 peerAddress = server.serverSocketAddress(),
@@ -149,6 +151,16 @@ class TransferManager(
 
     private fun TransferServer.serverSocketAddress(): String = "127.0.0.1"
 
+    fun updateDeviceName(name: String) {
+        val clean = name.trim().ifBlank { return }
+        deviceName = clean
+        server.deviceName = clean
+        AppSettings.setDeviceName(context, clean)
+        if (server.isRunning.value) {
+            discovery.restartBroadcasting(deviceName, deviceId)
+        }
+    }
+
     fun startReceiverMode(port: Int = 8990) {
         transferStartTime = System.currentTimeMillis()
         server.start(port)
@@ -160,7 +172,19 @@ class TransferManager(
         discovery.stopBroadcasting()
     }
 
-    fun startSendingFiles(peer: PeerDevice, files: List<FileItem>, onComplete: (Boolean) -> Unit) {
+    suspend fun requestConnection(peer: PeerDevice): Result<String> =
+        client.requestConnection(peer, deviceName)
+
+    suspend fun sendText(peer: PeerDevice, text: String, sessionToken: String? = null): Result<String> =
+        if (sessionToken != null) client.sendText(peer, deviceName, text, sessionToken)
+        else client.sendText(peer, deviceName, text)
+
+    fun startSendingFiles(
+        peer: PeerDevice,
+        files: List<FileItem>,
+        existingSessionToken: String? = null,
+        onComplete: (Boolean) -> Unit
+    ) {
         if (files.isEmpty()) return
 
         transferStartTime = System.currentTimeMillis()
@@ -181,9 +205,11 @@ class TransferManager(
         TransferForegroundService.start(context, files.first().name)
 
         currentTransferJob = scope.launch(Dispatchers.IO) {
-            val sessionToken = SecurityUtils.generateSessionToken()
+            val sessionToken = existingSessionToken ?: SecurityUtils.generateSessionToken()
 
-            val pairedSessionToken = if (!peer.pairingPin.isNullOrBlank()) {
+            val pairedSessionToken = if (existingSessionToken != null) {
+                existingSessionToken
+            } else if (!peer.pairingPin.isNullOrBlank()) {
                 client.pairWithPin(peer, peer.pairingPin, sessionToken).getOrNull()
             } else null
             if (peer.pairingPin != null && pairedSessionToken == null) {

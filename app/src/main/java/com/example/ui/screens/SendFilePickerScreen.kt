@@ -52,6 +52,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -156,6 +157,21 @@ fun SendFilePickerScreen(
             )
         }
         viewModel.addExternalFiles(items)
+    }
+    // Folder sharing: pick a whole folder, structure is preserved on the
+    // receiving phone (relative paths are sent with each file).
+    val folderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val items = enumerateFolder(context, treeUri)
+            viewModel.addExternalFiles(items)
+        }
     }
 
     val categories = listOf(
@@ -307,14 +323,28 @@ fun SendFilePickerScreen(
                             ) {
                                 Text("Browse Files", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             }
+                            Button(
+                                onClick = { folderLauncher.launch(null) },
+                                colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Send Folder", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
                 ) {
+                    Button(
+                        onClick = { folderLauncher.launch(null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Send Folder", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
                     Button(
                         onClick = { browseLauncher.launch(arrayOf("*/*")) },
                         colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
@@ -583,3 +613,81 @@ fun getCategoryColor(category: FileCategory): Color {
 }
 
 fun formatBytes(bytes: Long): String = com.example.util.FormatUtils.formatBytes(bytes)
+
+
+/** Recursively list a SAF folder, keeping each file's relative path. */
+private fun enumerateFolder(context: android.content.Context, treeUri: Uri): List<FileItem> {
+    val results = mutableListOf<FileItem>()
+    val rootDocId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (_: Exception) {
+        return emptyList()
+    }
+    val rootName = documentName(context, treeUri, rootDocId) ?: "Folder"
+
+    fun walk(parentDocId: String, prefix: String, depth: Int) {
+        if (depth > 10 || results.size >= 500) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext() && results.size < 500) {
+                    val docId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: continue
+                    val mime = cursor.getString(2) ?: "application/octet-stream"
+                    val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                    val relative = "$prefix/$name"
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        walk(docId, relative, depth + 1)
+                    } else {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        val category = when {
+                            mime.startsWith("image/") -> FileCategory.PHOTO
+                            mime.startsWith("video/") -> FileCategory.VIDEO
+                            mime.startsWith("audio/") -> FileCategory.AUDIO
+                            mime == "application/vnd.android.package-archive" -> FileCategory.APP
+                            else -> FileCategory.DOCUMENT
+                        }
+                        results.add(
+                            FileItem(
+                                id = "folder_${docUri.hashCode()}_$relative",
+                                name = name,
+                                path = docUri.toString(),
+                                size = size,
+                                mimeType = mime,
+                                category = category,
+                                isSelected = true,
+                                relativePath = relative
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Unreadable sub-folder: skip it, keep the rest.
+        }
+    }
+
+    walk(rootDocId, rootName, 0)
+    return results
+}
+
+private fun documentName(context: android.content.Context, treeUri: Uri, docId: String): String? {
+    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+    return try {
+        context.contentResolver.query(
+            docUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}

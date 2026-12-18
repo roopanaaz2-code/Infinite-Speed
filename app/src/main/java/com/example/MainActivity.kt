@@ -34,7 +34,31 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import android.widget.Toast
+import com.example.ui.screens.formatBytes
+import com.example.ui.theme.DarkNavyCard
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.RedDanger
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,6 +76,7 @@ import com.example.ui.screens.ActiveTransferScreen
 import com.example.ui.screens.GroupShareScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.MediaViewerScreen
 import com.example.ui.screens.RadarDiscoveryScreen
 import com.example.ui.screens.ReceiveScreen
 import com.example.ui.screens.SendFilePickerScreen
@@ -151,6 +176,15 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainContent(viewModel: MainViewModel) {
     val currentScreen by viewModel.currentScreen.collectAsState()
+    val context = LocalContext.current
+    val statusMessage by viewModel.statusMessage.collectAsState()
+    LaunchedEffect(statusMessage) {
+        statusMessage?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            viewModel.clearStatusMessage()
+        }
+    }
+    GlobalRequestDialogs(viewModel)
 
     // Request necessary runtime permissions
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -279,8 +313,149 @@ fun MainContent(viewModel: MainViewModel) {
                     Screen.WEB_SHARE -> WebShareScreen(viewModel = viewModel)
                     Screen.SETTINGS -> SettingsScreen(viewModel = viewModel)
                     Screen.TROUBLESHOOTING -> SettingsScreen(viewModel = viewModel)
+                    Screen.MEDIA_VIEWER -> MediaViewerScreen(viewModel = viewModel)
                 }
             }
         }
+    }
+}
+
+
+/**
+ * Accept/decline and received-text dialogs, shown on ANY screen so a
+ * connection request is never missed because the user is elsewhere.
+ */
+@Composable
+fun GlobalRequestDialogs(viewModel: MainViewModel) {
+    val incomingRequest by viewModel.incomingRequest.collectAsState()
+    val connectionRequest by viewModel.connectionRequest.collectAsState()
+    val receivedText by viewModel.receivedText.collectAsState()
+    val clipboard = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
+    val context = LocalContext.current
+
+    incomingRequest?.let { req ->
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Incoming Transfer Request", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            text = {
+                Column {
+                    Text("${req.senderName} wants to send you:", fontSize = 13.sp)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Card(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                        colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                "${req.files.size} files",
+                                fontWeight = FontWeight.Bold, color = CyanElectric
+                            )
+                            Text(
+                                "Total size: ${formatBytes(req.totalSize)}",
+                                fontSize = 12.sp, color = TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            req.files.take(4).forEach { f ->
+                                Text(
+                                    "• ${f.relativePath ?: f.fileName} (${formatBytes(f.fileSize)})",
+                                    fontSize = 11.sp, color = TextWhite, maxLines = 1
+                                )
+                            }
+                            if (req.files.size > 4) {
+                                Text("+ ${req.files.size - 4} more files", fontSize = 11.sp, color = TextMuted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.acceptIncomingTransfer() },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess)
+                ) {
+                    Text("Accept & Receive", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.declineIncomingTransfer() }) {
+                    Text("Decline", color = RedDanger)
+                }
+            }
+        )
+    }
+
+    if (incomingRequest == null) {
+        connectionRequest?.let { req ->
+            AlertDialog(
+                onDismissRequest = { },
+                title = { Text("Connection Request", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+                text = {
+                    Text(
+                        "${req.senderName} wants to connect to your phone to share files or text.",
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.acceptConnectionRequest() },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess)
+                    ) {
+                        Text("Accept", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.declineConnectionRequest() }) {
+                        Text("Decline", color = RedDanger)
+                    }
+                }
+            )
+        }
+    }
+
+    receivedText?.let { received ->
+        val isUrl = received.text.trim().startsWith("http://") ||
+            received.text.trim().startsWith("https://")
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissReceivedText() },
+            title = {
+                Text("Text from ${received.senderName}", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .height(220.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(received.text, fontSize = 15.sp, color = TextWhite)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(received.text))
+                        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                        viewModel.dismissReceivedText()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanElectric)
+                ) {
+                    Text("Copy", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (isUrl) {
+                        TextButton(onClick = {
+                            runCatching { uriHandler.openUri(received.text.trim()) }
+                        }) {
+                            Text("Open Link", color = CyanElectric)
+                        }
+                    }
+                    TextButton(onClick = { viewModel.dismissReceivedText() }) {
+                        Text("Close", color = TextMuted)
+                    }
+                }
+            }
+        )
     }
 }

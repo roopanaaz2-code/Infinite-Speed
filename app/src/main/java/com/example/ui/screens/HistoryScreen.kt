@@ -184,7 +184,14 @@ fun HistoryScreen(
                 items(filteredList, key = { it.id }) { item ->
                     HistoryItemCard(
                         item = item,
-                        onDelete = { viewModel.deleteHistoryItem(item.id) }
+                        onDelete = { viewModel.deleteHistoryItem(item.id) },
+                        onOpen = {
+                            if (item.direction == TransferDirection.RECEIVE &&
+                                item.status == TransferStatus.COMPLETED
+                            ) {
+                                viewModel.openViewer(item)
+                            }
+                        }
                     )
                 }
             }
@@ -218,14 +225,17 @@ fun HistoryScreen(
 @Composable
 fun HistoryItemCard(
     item: TransferEntity,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onOpen: () -> Unit = {}
 ) {
     val isSend = item.direction == TransferDirection.SEND
     val dateFormat = remember { SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault()) }
     val dateStr = remember(item.timestamp) { dateFormat.format(Date(item.timestamp)) }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
     ) {
@@ -274,6 +284,13 @@ fun HistoryItemCard(
                         fontSize = 11.sp,
                         color = TextMuted.copy(alpha = 0.7f)
                     )
+                    if (!isSend && item.status == TransferStatus.COMPLETED) {
+                        Text(
+                            text = "Tap to open / play / install",
+                            fontSize = 11.sp,
+                            color = CyanElectric
+                        )
+                    }
                 }
             }
 

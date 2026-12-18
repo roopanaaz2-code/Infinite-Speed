@@ -104,6 +104,83 @@ class TransferClient(
         }
     }
 
+    /**
+     * Easy connection: ask the tapped device to accept/decline. Returns the
+     * approved session token, which later file/text sends reuse.
+     */
+    suspend fun requestConnection(
+        peer: PeerDevice,
+        senderName: String,
+        sessionToken: String = SecurityUtils.generateSessionToken()
+    ): Result<String> = withContext(Dispatchers.IO) {
+        isCancelled = false
+        try {
+            val url = URL("http://${peer.ipAddress}:${peer.port}/api/connect-request")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 15000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val payload = JSONObject().apply {
+                put("senderName", senderName)
+                put("token", sessionToken)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+            if (conn.responseCode != 200) {
+                return@withContext Result.failure(Exception("Device did not respond to the connection request"))
+            }
+            val status = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                .optString("status")
+            if (status == "accepted" || waitForApproval(peer, sessionToken)) {
+                Result.success(sessionToken)
+            } else {
+                Result.failure(Exception("Connection was declined or timed out"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /** Send a text / link / code snippet; receiver can copy it with one tap. */
+    suspend fun sendText(
+        peer: PeerDevice,
+        senderName: String,
+        text: String,
+        sessionToken: String = SecurityUtils.generateSessionToken()
+    ): Result<String> = withContext(Dispatchers.IO) {
+        isCancelled = false
+        try {
+            val url = URL("http://${peer.ipAddress}:${peer.port}/api/text")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 15000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val payload = JSONObject().apply {
+                put("senderName", senderName)
+                put("text", text)
+                put("token", sessionToken)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+            if (conn.responseCode != 200) {
+                return@withContext Result.failure(Exception("Text could not be sent (${conn.responseCode})"))
+            }
+            val status = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                .optString("status")
+            if (status == "delivered" || waitForApproval(peer, sessionToken)) {
+                Result.success(sessionToken)
+            } else {
+                Result.failure(Exception("Receiver declined or did not respond"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun sendFiles(
         peer: PeerDevice,
         files: List<FileItem>,
@@ -128,14 +205,18 @@ class TransferClient(
 
             val filesArray = JSONArray()
             var overallTotalBytes = 0L
+            val shaByFileId = mutableMapOf<String, String>()
             for (f in files) {
                 overallTotalBytes += f.size
+                val sha = sha256ForFile(f)
+                shaByFileId[f.id] = sha
                 val item = JSONObject().apply {
                     put("id", f.id)
                     put("name", f.name)
                     put("size", f.size)
                     put("mimeType", f.mimeType)
-                    put("sha256", sha256ForFile(f))
+                    put("sha256", sha)
+                    if (!f.relativePath.isNullOrBlank()) put("relativePath", f.relativePath)
                 }
                 filesArray.put(item)
             }
@@ -152,7 +233,10 @@ class TransferClient(
                 return@withContext Result.failure(Exception("Receiver rejected transfer manifest ($manifestCode)"))
             }
             val manifestResponse = manifestConn.inputStream.bufferedReader().use { it.readText() }
-            val manifestStatus = JSONObject(manifestResponse).optString("status")
+            val manifestJson = JSONObject(manifestResponse)
+            val manifestStatus = manifestJson.optString("status")
+            // Resume offsets from a new receiver; absent on old peers = send in full.
+            val offsetsJson = manifestJson.optJSONObject("offsets")
             if (manifestStatus == "pending_user_approval") {
                 val approved = waitForApproval(peer, sessionToken)
                 if (!approved) return@withContext Result.failure(Exception("Receiver did not approve the transfer"))
@@ -180,9 +264,12 @@ class TransferClient(
                     return@withContext Result.failure(Exception("Transfer cancelled by user"))
                 }
 
+                val resumeOffset = offsetsJson?.optLong(fileItem.id, 0L) ?: 0L
                 val transferResult = uploadSingleFile(
                     peer = peer,
                     file = fileItem,
+                    sha256 = shaByFileId[fileItem.id] ?: "",
+                    resumeOffset = resumeOffset,
                     fileIndex = index + 1,
                     totalFiles = files.size,
                     overallTotalBytes = overallTotalBytes,
@@ -220,6 +307,8 @@ class TransferClient(
     private fun uploadSingleFile(
         peer: PeerDevice,
         file: FileItem,
+        sha256: String,
+        resumeOffset: Long,
         fileIndex: Int,
         totalFiles: Int,
         overallTotalBytes: Long,
@@ -241,6 +330,19 @@ class TransferClient(
                 FileInputStream(f)
             }
             val sourceLength = resolveSourceLength(file)
+            val offset = resumeOffset.coerceIn(0L, sourceLength)
+            val remaining = sourceLength - offset
+            // Skip the part the receiver already holds (resume).
+            var skipped = 0L
+            while (skipped < offset) {
+                val n = inputStream.skip(offset - skipped)
+                if (n <= 0) {
+                    if (inputStream.read() == -1) break
+                    skipped++
+                } else {
+                    skipped += n
+                }
+            }
 
             val uploadUrl = URL("http://${peer.ipAddress}:${peer.port}/api/upload")
             conn = (uploadUrl.openConnection() as HttpURLConnection).apply {
@@ -248,20 +350,25 @@ class TransferClient(
                 readTimeout = 300000
                 requestMethod = "POST"
                 doOutput = true
-                setFixedLengthStreamingMode(sourceLength)
+                setFixedLengthStreamingMode(remaining)
                 setRequestProperty("Content-Type", file.mimeType)
-                setRequestProperty("Content-Length", sourceLength.toString())
+                setRequestProperty("Content-Length", remaining.toString())
                 setRequestProperty("X-File-Size", sourceLength.toString())
+                setRequestProperty("X-Total-Size", sourceLength.toString())
+                setRequestProperty("X-Offset", offset.toString())
                 setRequestProperty("X-File-Name", URLEncoder.encode(file.name, "UTF-8"))
+                if (!file.relativePath.isNullOrBlank()) {
+                    setRequestProperty("X-Relative-Path", URLEncoder.encode(file.relativePath, "UTF-8"))
+                }
                 setRequestProperty("X-File-Id", file.id)
-                setRequestProperty("X-File-Sha256", sha256ForFile(file))
+                setRequestProperty("X-File-Sha256", sha256)
                 setRequestProperty("X-Session-Token", currentSessionToken)
                 setRequestProperty("Connection", "close")
             }
 
             val buffer = ByteArray(128 * 1024) // 128KB chunk for high throughput
-            val digest = MessageDigest.getInstance("SHA-256")
-            var fileBytesSent = 0L
+            var fileBytesSent = offset
+            if (offset > 0) onBytesChunkSent(offset, 0L, offset)
 
             var lastCalcTime = System.currentTimeMillis()
             var lastSentBytes = 0L
@@ -278,7 +385,6 @@ class TransferClient(
                     }
 
                     outputStream.write(buffer, 0, bytesRead)
-                    digest.update(buffer, 0, bytesRead)
                     fileBytesSent += bytesRead
 
                     val now = System.currentTimeMillis()
@@ -331,8 +437,9 @@ class TransferClient(
                     requestMethod = "GET"
                 }
                 if (conn.responseCode == 200) {
-                    val approved = JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).optBoolean("approved")
-                    if (approved) return true
+                    val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    if (json.optBoolean("approved")) return true
+                    if (json.optBoolean("declined")) return false
                 }
             } catch (_: Exception) { }
             Thread.sleep(1000)

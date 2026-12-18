@@ -64,13 +64,12 @@ fun ReceiveScreen(
     viewModel: MainViewModel,
     modifier: Modifier = Modifier
 ) {
-    val incomingRequest by viewModel.incomingRequest.collectAsState()
 
+    // Receiver stays on while the app is open (easy connection), so leaving
+    // this screen does not stop listening.
     DisposableEffect(Unit) {
         viewModel.startReceiving()
-        onDispose {
-            viewModel.stopReceiving()
-        }
+        onDispose { }
     }
 
     val ip = viewModel.localIp
@@ -250,79 +249,5 @@ fun ReceiveScreen(
                 }
             }
         }
-    }
-
-    // Incoming Transfer Request Approval Dialog
-    incomingRequest?.let { req ->
-        AlertDialog(
-            onDismissRequest = { /* Require choice */ },
-            title = {
-                Text(
-                    text = "Incoming Transfer Request",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "${req.senderName} wants to send you:",
-                        fontSize = 13.sp,
-                        color = TextWhite
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Card(
-                        shape = RoundedCornerShape(8.dp),
-                        colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "${req.files.size} files",
-                                fontWeight = FontWeight.Bold,
-                                color = CyanElectric
-                            )
-                            Text(
-                                text = "Total size: ${formatBytes(req.totalSize)}",
-                                fontSize = 12.sp,
-                                color = TextMuted
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            req.files.take(3).forEach { f ->
-                                Text(
-                                    text = "• ${f.fileName} (${formatBytes(f.fileSize)})",
-                                    fontSize = 11.sp,
-                                    color = TextWhite,
-                                    maxLines = 1
-                                )
-                            }
-                            if (req.files.size > 3) {
-                                Text(
-                                    text = "+ ${req.files.size - 3} more files",
-                                    fontSize = 11.sp,
-                                    color = TextMuted
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { viewModel.acceptIncomingTransfer() },
-                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
-                    modifier = Modifier.testTag("accept_transfer_button")
-                ) {
-                    Text("Accept & Receive", color = Color(0xFF080D1A), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { viewModel.declineIncomingTransfer() },
-                    modifier = Modifier.testTag("decline_transfer_button")
-                ) {
-                    Text("Decline", color = RedDanger)
-                }
-            }
-        )
     }
 }

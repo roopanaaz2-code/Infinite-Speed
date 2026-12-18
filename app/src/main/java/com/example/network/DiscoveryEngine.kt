@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import com.example.model.PeerDevice
+import com.example.storage.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,15 +52,18 @@ class DiscoveryEngine(
     fun startBroadcasting(deviceName: String, deviceId: String, port: Int = DEFAULT_HTTP_PORT) {
         if (_isBroadcasting.value) return
         _isBroadcasting.value = true
+        val safeName = deviceName.replace("|", " ").replace(":", " ").trim()
+            .ifBlank { "Infinite Speed Peer" }
 
         // 1. Android NSD Registration
         try {
             val serviceInfo = NsdServiceInfo().apply {
-                serviceName = "InfiniteSpeed-$deviceName"
+                serviceName = "InfiniteSpeed-$safeName"
                 serviceType = SERVICE_TYPE
                 setPort(port)
                 // Carry the real deviceId so QR pairing can match this peer.
                 setAttribute("deviceId", deviceId)
+                setAttribute("avatar", if (AppSettings.hasAvatar(context)) "1" else "0")
             }
 
             nsdRegistrationListener = object : NsdManager.RegistrationListener {
@@ -78,7 +82,7 @@ class DiscoveryEngine(
             try {
                 socket = DatagramSocket()
                 socket.broadcast = true
-                val beaconMessage = "INFINITE_SPEED_BEACON|$deviceName|$port|$deviceId"
+                val beaconMessage = "INFINITE_SPEED_BEACON|$safeName|$port|$deviceId|${if (AppSettings.hasAvatar(context)) 1 else 0}"
                 val sendData = beaconMessage.toByteArray()
 
                 while (isActive) {
@@ -99,6 +103,11 @@ class DiscoveryEngine(
                 socket?.close()
             }
         }
+    }
+
+    fun restartBroadcasting(deviceName: String, deviceId: String, port: Int = DEFAULT_HTTP_PORT) {
+        stopBroadcasting()
+        startBroadcasting(deviceName, deviceId, port)
     }
 
     fun stopBroadcasting() {
@@ -148,6 +157,7 @@ class DiscoveryEngine(
                                 val name = parts[1]
                                 val port = parts[2].toIntOrNull() ?: DEFAULT_HTTP_PORT
                                 val id = parts[3]
+                                val hasAvatar = parts.getOrNull(4) == "1" 
 
                                 addOrUpdateDevice(
                                     PeerDevice(
@@ -156,7 +166,8 @@ class DiscoveryEngine(
                                         ipAddress = senderIp,
                                         port = port,
                                         connectionType = "Wi-Fi Direct / LAN",
-                                        lastSeen = System.currentTimeMillis()
+                                        lastSeen = System.currentTimeMillis(),
+                                        hasAvatar = hasAvatar
                                     )
                                 )
                             }
@@ -190,6 +201,8 @@ class DiscoveryEngine(
                                 val name = resolvedInfo.serviceName.removePrefix("InfiniteSpeed-")
                                 val txtId = resolvedInfo.attributes["deviceId"]
                                     ?.let { String(it, Charsets.UTF_8) }?.takeIf { it.isNotBlank() }
+                                val txtAvatar = resolvedInfo.attributes["avatar"]
+                                    ?.let { String(it, Charsets.UTF_8) } == "1" 
                                 addOrUpdateDevice(
                                     PeerDevice(
                                         id = txtId ?: "nsd_$host",
@@ -197,7 +210,8 @@ class DiscoveryEngine(
                                         ipAddress = host,
                                         port = port,
                                         connectionType = "NSD Local",
-                                        lastSeen = System.currentTimeMillis()
+                                        lastSeen = System.currentTimeMillis(),
+                                        hasAvatar = txtAvatar
                                     )
                                 )
                             }

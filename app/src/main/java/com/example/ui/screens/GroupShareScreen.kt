@@ -79,7 +79,7 @@ fun GroupShareScreen(
     // connects to a port where nothing is running.
     DisposableEffect(Unit) {
         viewModel.startReceiving()
-        onDispose { viewModel.stopReceiving() }
+        onDispose { }
     }
 
     val groupQrPayload = remember(viewModel.localIp, viewModel.deviceId, viewModel.pairingPin, viewModel.deviceName) {

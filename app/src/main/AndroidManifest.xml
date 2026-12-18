@@ -35,6 +35,9 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Install received APKs from inside the app (user still confirms) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- Camera for QR Code pairing -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature

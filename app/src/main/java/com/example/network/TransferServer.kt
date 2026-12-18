@@ -10,6 +10,8 @@ import com.example.model.FileItem
 import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.security.SecurityUtils
+import com.example.storage.AppSettings
+import com.example.storage.SafStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,7 +50,20 @@ data class IncomingFileInfo(
     val fileName: String,
     val fileSize: Long,
     val mimeType: String,
-    val expectedSha256: String
+    val expectedSha256: String,
+    val relativePath: String? = null
+)
+
+data class ConnectionRequest(
+    val senderName: String,
+    val senderIp: String,
+    val sessionToken: String
+)
+
+data class ReceivedText(
+    val senderName: String,
+    val text: String,
+    val sessionToken: String
 )
 
 data class ServerTransferProgress(
@@ -59,7 +74,9 @@ data class ServerTransferProgress(
     val speedBps: Long,
     val status: TransferStatus,
     val isVerified: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val savedPath: String? = null,
+    val mimeType: String = "application/octet-stream"
 )
 
 class TransferServer(
@@ -81,9 +98,17 @@ class TransferServer(
     private val _transferProgress = MutableStateFlow<ServerTransferProgress?>(null)
     val transferProgress: StateFlow<ServerTransferProgress?> = _transferProgress.asStateFlow()
 
+    private val _connectionRequests = MutableSharedFlow<ConnectionRequest>(extraBufferCapacity = 10)
+    val connectionRequests: SharedFlow<ConnectionRequest> = _connectionRequests.asSharedFlow()
+
+    private val _receivedTexts = MutableSharedFlow<ReceivedText>(extraBufferCapacity = 10)
+    val receivedTexts: SharedFlow<ReceivedText> = _receivedTexts.asSharedFlow()
+
     // Host files ready for download (e.g. for Web Share or Receiver-pull transfers)
     private val sharedFilesMap = mutableMapOf<String, FileItem>()
     private val acceptedSessions = mutableSetOf<String>()
+    private val declinedSessions = mutableSetOf<String>()
+    private val pendingTexts = mutableMapOf<String, ReceivedText>()
 
     fun setSharedFiles(files: List<FileItem>) {
         synchronized(sharedFilesMap) {
@@ -95,8 +120,22 @@ class TransferServer(
     fun approveSession(token: String) {
         synchronized(acceptedSessions) {
             acceptedSessions.add(token)
+            declinedSessions.remove(token)
         }
+        // Deliver a text that was waiting for this approval, if any.
+        val pending = synchronized(pendingTexts) { pendingTexts.remove(token) }
+        if (pending != null) _receivedTexts.tryEmit(pending)
     }
+
+    fun declineSession(token: String) {
+        synchronized(acceptedSessions) {
+            declinedSessions.add(token)
+        }
+        synchronized(pendingTexts) { pendingTexts.remove(token) }
+    }
+
+    private fun isSessionDeclined(token: String): Boolean =
+        token.isNotBlank() && synchronized(acceptedSessions) { declinedSessions.contains(token) }
 
     private fun isSessionApproved(token: String): Boolean = token.isNotBlank() && synchronized(acceptedSessions) {
         acceptedSessions.contains(token)
@@ -173,7 +212,8 @@ class TransferServer(
                     val json = JSONObject().apply {
                         put("status", "ok")
                         put("name", deviceName)
-                        put("version", "1.0.0")
+                        put("version", "2.0.0")
+                        put("hasAvatar", AppSettings.hasAvatar(context))
                         put("requirePin", requiredPin.isNotBlank())
                         put("ip", NetworkUtils.getLocalIpAddress())
                     }
@@ -205,6 +245,66 @@ class TransferServer(
                     }
                 }
 
+                // Easy connection: sender taps this device in the nearby list.
+                method == "POST" && path == "/api/connect-request" -> {
+                    val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                    val body = readBody(input, contentLength)
+                    val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                    val token = json.optString("token", UUID.randomUUID().toString())
+                    if (autoAccept || isSessionApproved(token)) {
+                        approveSession(token)
+                        sendJsonResponse(output, 200, JSONObject().put("status", "accepted").toString())
+                    } else {
+                        _connectionRequests.tryEmit(
+                            ConnectionRequest(
+                                senderName = json.optString("senderName", "Unknown"),
+                                senderIp = socket.inetAddress.hostAddress ?: "",
+                                sessionToken = token
+                            )
+                        )
+                        sendJsonResponse(output, 200, JSONObject().put("status", "pending_user_approval").toString())
+                    }
+                }
+
+                // Text / clipboard sharing.
+                method == "POST" && path == "/api/text" -> {
+                    val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                    val body = readBody(input, contentLength)
+                    val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                    val token = json.optString("token", UUID.randomUUID().toString())
+                    val received = ReceivedText(
+                        senderName = json.optString("senderName", "Unknown"),
+                        text = json.optString("text", ""),
+                        sessionToken = token
+                    )
+                    when {
+                        received.text.isBlank() ->
+                            sendJsonResponse(output, 400, JSONObject().put("error", "Empty text").toString())
+                        autoAccept || isSessionApproved(token) -> {
+                            approveSession(token)
+                            _receivedTexts.tryEmit(received)
+                            sendJsonResponse(output, 200, JSONObject().put("status", "delivered").toString())
+                        }
+                        else -> {
+                            synchronized(pendingTexts) { pendingTexts[token] = received }
+                            _connectionRequests.tryEmit(
+                                ConnectionRequest(received.senderName, socket.inetAddress.hostAddress ?: "", token)
+                            )
+                            sendJsonResponse(output, 200, JSONObject().put("status", "pending_user_approval").toString())
+                        }
+                    }
+                }
+
+                // Profile photo thumbnail for the nearby list.
+                method == "GET" && path == "/api/avatar" -> {
+                    val thumb = AppSettings.avatarThumbFile(context)
+                    if (thumb.exists()) {
+                        sendRawResponse(output, 200, "OK", "image/jpeg", thumb.readBytes())
+                    } else {
+                        sendRawResponse(output, 404, "Not Found", "text/plain", "No avatar".toByteArray())
+                    }
+                }
+
                 // Transfer Manifest (Sender announces files)
                 method == "POST" && path == "/api/manifest" -> {
                     val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
@@ -224,9 +324,10 @@ class TransferServer(
                         val size = item.getLong("size")
                         val mime = item.optString("mimeType", "application/octet-stream")
                         val sha256 = item.optString("sha256", "")
+                        val relativePath = sanitizeRelativePath(item.optString("relativePath", ""))
 
                         totalSize += size
-                        fileList.add(IncomingFileInfo(fileId, fileName, size, mime, sha256))
+                        fileList.add(IncomingFileInfo(fileId, fileName, size, mime, sha256, relativePath))
                     }
 
                     val request = IncomingTransferRequest(
@@ -237,13 +338,26 @@ class TransferServer(
                         sessionToken = sessionToken
                     )
 
-                    if (autoAccept || isSessionApproved(sessionToken)) {
+                    // Resume handshake: tell the sender how many bytes of each
+                    // file we already hold from an interrupted transfer, so it
+                    // continues from there instead of starting at zero. Old
+                    // senders ignore this field and send the full file.
+                    val offsets = JSONObject()
+                    for (f in fileList) {
+                        val held = partialFileFor(resumeKey(f.fileName, f.fileSize, f.expectedSha256)).length()
+                        offsets.put(f.fileId, if (held in 1..f.fileSize) held else 0L)
+                    }
+                    val status = if (autoAccept || isSessionApproved(sessionToken)) {
                         approveSession(sessionToken)
-                        sendJsonResponse(output, 200, JSONObject().put("status", "accepted").toString())
+                        "accepted"
                     } else {
                         _incomingRequests.tryEmit(request)
-                        sendJsonResponse(output, 200, JSONObject().put("status", "pending_user_approval").toString())
+                        "pending_user_approval"
                     }
+                    sendJsonResponse(
+                        output, 200,
+                        JSONObject().put("status", status).put("offsets", offsets).toString()
+                    )
                 }
 
                 // File Upload (Sender streams file to this Receiver)
@@ -262,7 +376,13 @@ class TransferServer(
                 // Sender polls while the user reviews the incoming transfer dialog.
                 method == "GET" && path == "/api/session" -> {
                     val token = queryParams(query)["token"].orEmpty()
-                    sendJsonResponse(output, 200, JSONObject().put("approved", isSessionApproved(token)).toString())
+                    sendJsonResponse(
+                        output, 200,
+                        JSONObject()
+                            .put("approved", isSessionApproved(token))
+                            .put("declined", isSessionDeclined(token))
+                            .toString()
+                    )
                 }
 
                 // File Download (Recipient or Web browser downloads file from this device)
@@ -291,6 +411,29 @@ class TransferServer(
         }
     }
 
+    private fun resumeKey(fileName: String, size: Long, sha256: String): String {
+        val raw = "$fileName|$size|$sha256"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun partialFileFor(key: String): File {
+        val dir = File(context.filesDir, "partials")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$key.part")
+    }
+
+    /** Keep folder structure, drop anything that could escape the save folder. */
+    private fun sanitizeRelativePath(raw: String): String? {
+        if (raw.isBlank()) return null
+        val parts = raw.replace('\\', '/').split("/")
+            .map { SecurityUtils.sanitizeFileName(it) }
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .take(10)
+        return parts.takeIf { it.isNotEmpty() }?.joinToString("/")
+    }
+
     private fun handleFileUpload(
         input: InputStream,
         output: OutputStream,
@@ -300,142 +443,213 @@ class TransferServer(
         val fileName = SecurityUtils.sanitizeFileName(fileNameRaw)
         val fileId = headers["x-file-id"] ?: UUID.randomUUID().toString()
         val expectedSha256 = headers["x-file-sha256"] ?: ""
-        val contentLength = headers["x-file-size"]?.toLongOrNull()?.takeIf { it > 0L }
-            ?: headers["content-length"]?.toLongOrNull()?.takeIf { it > 0L }
+        val mimeType = headers["content-type"] ?: "application/octet-stream"
+        val relativePath = sanitizeRelativePath(
+            headers["x-relative-path"]?.let { URLDecoder.decode(it, "UTF-8") } ?: ""
+        )
+        // Total file size vs. bytes in THIS request (they differ when resuming).
+        val totalSize = headers["x-total-size"]?.toLongOrNull()
+            ?: headers["x-file-size"]?.toLongOrNull()
+            ?: headers["content-length"]?.toLongOrNull()
             ?: 0L
-        if (contentLength <= 0L) {
-            sendJsonResponse(output, 411, JSONObject().put("error", "Missing upload length").toString())
+        val bodyLength = headers["content-length"]?.toLongOrNull() ?: 0L
+        val offset = (headers["x-offset"]?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
+
+        val partial = partialFileFor(resumeKey(fileName, totalSize, expectedSha256))
+        val held = if (partial.exists()) partial.length() else 0L
+        if (offset != held || offset > totalSize || offset + bodyLength > totalSize) {
+            // Tell the sender where we actually are so it can resume correctly.
+            sendJsonResponse(
+                output, 409,
+                JSONObject().put("error", "Offset mismatch").put("offset", held).toString()
+            )
             return
         }
 
-        val downloadDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "InfiniteSpeed")
-        if (!downloadDir.exists()) downloadDir.mkdirs()
-
-        var destFile = File(downloadDir, fileName)
-        var counter = 1
-        val nameWithoutExt = fileName.substringBeforeLast(".")
-        val ext = if (fileName.contains(".")) ".${fileName.substringAfterLast(".")}" else ""
-        while (destFile.exists()) {
-            destFile = File(downloadDir, "${nameWithoutExt}_$counter$ext")
-            counter++
+        val digest = MessageDigest.getInstance("SHA-256")
+        // Hash the already-held prefix so the final checksum covers the whole file.
+        if (held > 0) {
+            FileInputStream(partial).use { existing ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val r = existing.read(buf)
+                    if (r == -1) break
+                    digest.update(buf, 0, r)
+                }
+            }
         }
 
-        val mediaUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, headers["content-type"] ?: "application/octet-stream")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/InfiniteSpeed")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-        } else null
-
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(128 * 1024) // 128KB buffer for max throughput
-        var bytesReadTotal = 0L
+        val buffer = ByteArray(128 * 1024)
+        var receivedThisRequest = 0L
         val startTime = System.currentTimeMillis()
         var lastSpeedCalcTime = startTime
-        var lastBytes = 0L
+        var lastBytes = offset
         var currentSpeed = 0L
 
         try {
-            val destination = mediaUri?.let { context.contentResolver.openOutputStream(it) }
-                ?: FileOutputStream(destFile)
-            destination.use { fos ->
-                var read: Int
-                while (bytesReadTotal < contentLength) {
-                    val toRead = minOf(buffer.size.toLong(), contentLength - bytesReadTotal).toInt()
-                    read = input.read(buffer, 0, toRead)
+            FileOutputStream(partial, offset > 0).use { fos ->
+                while (receivedThisRequest < bodyLength) {
+                    val toRead = minOf(buffer.size.toLong(), bodyLength - receivedThisRequest).toInt()
+                    val read = input.read(buffer, 0, toRead)
                     if (read == -1) break
-
                     fos.write(buffer, 0, read)
                     digest.update(buffer, 0, read)
-                    bytesReadTotal += read
+                    receivedThisRequest += read
 
                     val now = System.currentTimeMillis()
                     if (now - lastSpeedCalcTime >= 500) {
                         val durationSec = (now - lastSpeedCalcTime) / 1000.0
-                        val deltaBytes = bytesReadTotal - lastBytes
-                        currentSpeed = (deltaBytes / durationSec).toLong()
-                        lastBytes = bytesReadTotal
+                        val totalSoFar = offset + receivedThisRequest
+                        currentSpeed = ((totalSoFar - lastBytes) / durationSec).toLong()
+                        lastBytes = totalSoFar
                         lastSpeedCalcTime = now
-
                         _transferProgress.value = ServerTransferProgress(
                             fileId = fileId,
-                            fileName = destFile.name,
-                            bytesTransferred = bytesReadTotal,
-                            totalBytes = contentLength,
+                            fileName = fileName,
+                            bytesTransferred = totalSoFar,
+                            totalBytes = totalSize,
                             speedBps = currentSpeed,
-                            status = TransferStatus.IN_PROGRESS
+                            status = TransferStatus.IN_PROGRESS,
+                            mimeType = mimeType
                         )
                     }
                 }
                 fos.flush()
             }
 
-            if (bytesReadTotal != contentLength) {
-                throw java.io.IOException("Incomplete upload: received $bytesReadTotal of $contentLength bytes")
+            val totalReceived = offset + receivedThisRequest
+            if (totalReceived != totalSize) {
+                // Keep the partial file: re-sending the same file resumes from here.
+                throw java.io.IOException(
+                    "Incomplete upload: received $totalReceived of $totalSize bytes (kept for resume)"
+                )
             }
 
             val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            val isVerified = expectedSha256.isEmpty() || expectedSha256.equals(actualSha256, ignoreCase = true)
-
+            val isVerified = expectedSha256.isEmpty() ||
+                expectedSha256.equals(actualSha256, ignoreCase = true)
             if (!isVerified) {
-                mediaUri?.let { context.contentResolver.delete(it, null, null) }
-                if (mediaUri == null) destFile.delete()
+                partial.delete()
                 _transferProgress.value = ServerTransferProgress(
-                    fileId = fileId,
-                    fileName = destFile.name,
-                    bytesTransferred = bytesReadTotal,
-                    totalBytes = contentLength,
-                    speedBps = 0,
-                    status = TransferStatus.FAILED,
-                    isVerified = false,
-                    error = "SHA-256 integrity mismatch"
+                    fileId = fileId, fileName = fileName,
+                    bytesTransferred = totalReceived, totalBytes = totalSize,
+                    speedBps = 0, status = TransferStatus.FAILED,
+                    isVerified = false, error = "SHA-256 integrity mismatch",
+                    mimeType = mimeType
                 )
-                sendJsonResponse(output, 200, JSONObject().put("success", false).put("verified", false).put("error", "SHA-256 integrity mismatch").toString())
+                sendJsonResponse(
+                    output, 200,
+                    JSONObject().put("success", false).put("verified", false)
+                        .put("error", "SHA-256 integrity mismatch").toString()
+                )
                 return
             }
 
-            if (mediaUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                context.contentResolver.update(mediaUri, ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }, null, null)
-            }
+            val savedPath = saveCompletedFile(partial, fileName, mimeType, relativePath)
+            partial.delete()
 
             _transferProgress.value = ServerTransferProgress(
-                fileId = fileId,
-                fileName = destFile.name,
-                bytesTransferred = bytesReadTotal,
-                totalBytes = contentLength,
-                speedBps = 0,
-                status = TransferStatus.COMPLETED,
-                isVerified = isVerified,
-                error = if (isVerified) null else "SHA-256 integrity mismatch"
+                fileId = fileId, fileName = fileName,
+                bytesTransferred = totalReceived, totalBytes = totalSize,
+                speedBps = 0, status = TransferStatus.COMPLETED,
+                isVerified = true, savedPath = savedPath, mimeType = mimeType
             )
-
-            val resp = JSONObject().apply {
-                put("success", isVerified)
-                put("bytesReceived", bytesReadTotal)
-                put("sha256", actualSha256)
-                put("verified", isVerified)
-                put("savedPath", mediaUri?.toString() ?: destFile.absolutePath)
-            }
-            sendJsonResponse(output, 200, resp.toString())
+            sendJsonResponse(
+                output, 200,
+                JSONObject()
+                    .put("success", true)
+                    .put("bytesReceived", totalReceived)
+                    .put("resumedFrom", offset)
+                    .put("sha256", actualSha256)
+                    .put("verified", true)
+                    .put("savedPath", savedPath)
+                    .toString()
+            )
         } catch (e: Exception) {
-            mediaUri?.let { context.contentResolver.delete(it, null, null) }
-            if (mediaUri == null) destFile.delete()
+            // Partial file stays on disk for resume; only report the failure.
             _transferProgress.value = ServerTransferProgress(
-                fileId = fileId,
-                fileName = destFile.name,
-                bytesTransferred = bytesReadTotal,
-                totalBytes = contentLength,
-                speedBps = 0,
-                status = TransferStatus.FAILED,
-                error = e.message
+                fileId = fileId, fileName = fileName,
+                bytesTransferred = offset + receivedThisRequest, totalBytes = totalSize,
+                speedBps = 0, status = TransferStatus.FAILED,
+                error = e.message, mimeType = mimeType
             )
-            sendJsonResponse(output, 500, JSONObject().put("error", e.message).toString())
+            runCatching {
+                sendJsonResponse(
+                    output, 500,
+                    JSONObject().put("error", e.message)
+                        .put("offset", if (partial.exists()) partial.length() else 0L)
+                        .toString()
+                )
+            }
         }
+    }
+
+    /**
+     * Move a completed partial file to its final home:
+     * 1. user-chosen SAF folder (SD card / custom), if still permitted;
+     * 2. otherwise Downloads/InfiniteSpeed, recreating shared sub-folders.
+     */
+    private fun saveCompletedFile(
+        partial: File,
+        fileName: String,
+        mimeType: String,
+        relativePath: String?
+    ): String {
+        val treeUri = AppSettings.saveTreeUri(context)
+        if (treeUri != null) {
+            val saved = FileInputStream(partial).use { input ->
+                SafStorage.writeFile(context, treeUri, relativePath, fileName, mimeType, input)
+            }
+            if (saved != null) return saved.toString()
+            // Permission lost / card removed: fall through to the default folder.
+        }
+
+        val subFolders = relativePath?.substringBeforeLast("/", "")?.takeIf { it.isNotBlank() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relativeDir = Environment.DIRECTORY_DOWNLOADS + "/InfiniteSpeed" +
+                (if (subFolders != null) "/$subFolders" else "")
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativeDir)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                try {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(partial).use { it.copyTo(out, 128 * 1024) }
+                    }
+                    context.contentResolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                        null, null
+                    )
+                    return uri.toString()
+                } catch (_: Exception) {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                }
+            }
+        }
+
+        val baseDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "InfiniteSpeed"
+        )
+        val destDir = if (subFolders != null) File(baseDir, subFolders) else baseDir
+        if (!destDir.exists()) destDir.mkdirs()
+        var destFile = File(destDir, fileName)
+        var counter = 1
+        val nameWithoutExt = fileName.substringBeforeLast(".")
+        val ext = if (fileName.contains(".")) ".${fileName.substringAfterLast(".")}" else ""
+        while (destFile.exists()) {
+            destFile = File(destDir, "${nameWithoutExt}_$counter$ext")
+            counter++
+        }
+        FileInputStream(partial).use { input ->
+            FileOutputStream(destFile).use { out -> input.copyTo(out, 128 * 1024) }
+        }
+        return destFile.absolutePath
     }
 
     private fun handleFileDownload(output: OutputStream, fileId: String, headers: Map<String, String>) {

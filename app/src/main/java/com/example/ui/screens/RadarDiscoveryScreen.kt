@@ -64,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import androidx.compose.ui.layout.ContentScale
 import com.example.model.PeerDevice
 import com.example.ui.MainViewModel
 import com.example.ui.theme.BlueNeon
@@ -87,6 +89,10 @@ fun RadarDiscoveryScreen(
 
     var showManualIpDialog by remember { mutableStateOf(false) }
     var manualIp by remember { mutableStateOf("") }
+    var textToSend by remember { mutableStateOf("") }
+    val connectingPeerId by viewModel.connectingPeerId.collectAsState()
+    val connectedPeer by viewModel.connectedPeer.collectAsState()
+    val selectedFiles by viewModel.selectedFiles.collectAsState()
 
     DisposableEffect(Unit) {
         viewModel.startRadarScanning()
@@ -234,11 +240,56 @@ fun RadarDiscoveryScreen(
         }
 
         Text(
-            text = "Ensure recipient tapped RECEIVE on their device",
+            text = if (selectedFiles.isEmpty()) {
+                "Tap a device to connect - they will get an accept request"
+            } else {
+                "Tap a device to send ${selectedFiles.size} selected file(s)"
+            },
             fontSize = 12.sp,
             color = TextMuted,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
+
+        if (connectedPeer != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Connected to ${connectedPeer!!.name}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = CyanElectric,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Text / clipboard sharing
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(
+                    text = "Send Text / Link / Code",
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TextWhite
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = textToSend,
+                    onValueChange = { textToSend = it },
+                    placeholder = { Text("Type or paste text here, then tap Send Text on a device", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanElectric,
+                        unfocusedBorderColor = Color(0xFF2D3E66),
+                        focusedContainerColor = DarkNavyCard,
+                        unfocusedContainerColor = DarkNavyCard
+                    )
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(20.dp))
 
@@ -284,10 +335,16 @@ fun RadarDiscoveryScreen(
             ) {
                 items(discoveredDevices, key = { it.ipAddress }) { peer ->
                     PeerDeviceCard(
-                        peer = peer,
-                        onConnect = { viewModel.sendToPeer(peer) }
-                    )
-                }
+                            peer = peer,
+                            isConnecting = connectingPeerId == peer.id,
+                            showTextButton = textToSend.isNotBlank(),
+                            onConnect = { viewModel.connectToPeer(peer) },
+                            onSendText = {
+                                viewModel.sendTextToPeer(peer, textToSend)
+                                textToSend = ""
+                            }
+                        )
+                    }
             }
         }
     }
@@ -345,70 +402,104 @@ fun RadarDiscoveryScreen(
 @Composable
 fun PeerDeviceCard(
     peer: PeerDevice,
-    onConnect: () -> Unit
+    isConnecting: Boolean = false,
+    showTextButton: Boolean = false,
+    onConnect: () -> Unit,
+    onSendText: () -> Unit = {}
 ) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(enabled = !isConnecting, onClick = onConnect)
             .testTag("peer_card_${peer.ipAddress}"),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = DarkNavyCard)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(DarkNavySurfaceVariant),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.PhoneAndroid,
-                        contentDescription = null,
-                        tint = CyanElectric,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    if (peer.hasAvatar) {
+                        AsyncImage(
+                            model = "http://${peer.ipAddress}:${peer.port}/api/avatar",
+                            contentDescription = peer.name,
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .background(DarkNavySurfaceVariant),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = peer.name.trim().take(1).uppercase().ifBlank { "?" },
+                                color = CyanElectric,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = peer.name,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = TextWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${peer.ipAddress} • ${peer.connectionType}",
+                            fontSize = 12.sp,
+                            color = TextMuted
+                        )
+                    }
                 }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column {
+
+                Button(
+                    onClick = onConnect,
+                    enabled = !isConnecting,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanElectric),
+                    modifier = Modifier.testTag("connect_peer_${peer.ipAddress}")
+                ) {
                     Text(
-                        text = peer.name,
+                        text = if (isConnecting) "Waiting..." else "Connect",
+                        color = Color(0xFF080D1A),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = TextWhite,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${peer.ipAddress} • ${peer.connectionType}",
-                        fontSize = 12.sp,
-                        color = TextMuted
+                        fontSize = 13.sp
                     )
                 }
             }
 
-            Button(
-                onClick = onConnect,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CyanElectric),
-                modifier = Modifier.testTag("connect_peer_${peer.ipAddress}")
-            ) {
-                Text(
-                    text = "Send",
-                    color = Color(0xFF080D1A),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp
-                )
+            if (showTextButton) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onSendText,
+                    enabled = !isConnecting,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = DarkNavySurfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Send Text to ${peer.name}",
+                        color = TextWhite,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
             }
         }
     }
